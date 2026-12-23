@@ -1,3 +1,11 @@
+# 2.0.0 (alpha line)
+
+- works on both layouts of a hub (spinal-model-graph 4, spinal-core-connectorjs 2.10): see README
+- `nodes` / `nodesInfo` hold weak references (read and written as plain objects)
+- `getInfo`: the ref is brought up to date at each call (one object per node as before)
+- `getRealNodeAsync(id)`: asks the hub for a node that was not registered; `getNodeAsync` uses it first
+- `waitForInitialization()` gives a native Promise; `q` and `spinal-core-connectorjs_type` are no longer dependencies
+
 ### 1.0.14
 
 - export everything + interface

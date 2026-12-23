@@ -24,16 +24,22 @@
 
 // tslint:disable:function-name
 
-import { SpinalContext, SpinalGraph, SpinalNode } from 'spinal-model-graph';
-import * as qrcode from 'qrcode-generator';
-import * as q from 'q';
+import {
+  SpinalContext,
+  SpinalGraph,
+  SpinalNode,
+  graphLayout,
+  nodesByStaticId,
+} from 'spinal-model-graph';
+import qrcode = require('qrcode-generator');
+import { weakTable } from './weakTable';
 import type { SpinalNodeRef } from './interfaces/SpinalNodeRef';
 import type { SpinalNodeObject } from './interfaces/SpinalNodeObject';
 import {
   type SpinalNodeFindPredicateFunc,
   DEFAULT_PREDICATE,
 } from './interfaces/SpinalNodeFindPredicateFunc';
-import { Model } from 'spinal-core-connectorjs_type';
+import { Model } from 'spinal-core-connectorjs';
 
 const G_ROOT = typeof window === 'undefined' ? global : window;
 
@@ -51,16 +57,32 @@ type callback = (node: string | SpinalNodeRef) => any;
  *  @property {{[nodeId: string]: SpinalNode<any>}} nodes containing all SpinalNode currently loaded
  *  @property {SpinalGraph<any>} graph
  */
+/** the hub gave the node its id: the connector holds it from then on */
+function isStored(node: any): boolean {
+  const id = node._server_id;
+  return typeof id === 'number' && id > 0 && (id & 3) === 0;
+}
+
 class GraphManagerService {
   bindedNode: Map<string, Map<any, callback>>;
-  binders: Map<String, spinal.Process>;
+  binders: Map<String, any>;
   listenersOnNodeAdded: Map<any, callback>;
   listenerOnNodeRemove: Map<any, callback>;
   initialized: Promise<boolean>;
   nodes: { [nodeId: string]: SpinalNode<any> };
   nodesInfo: { [nodeId: string]: SpinalNodeRef };
   graph: SpinalGraph<any>;
-  initProm: q.Deferred<SpinalGraph<any>>;
+  initProm: {
+    promise: Promise<SpinalGraph<any>>;
+    resolve: (graph: SpinalGraph<any>) => void;
+    reject: (error: any) => void;
+  };
+  /**
+   * the nodes the hub does not have yet (made here, by createNode or by the program), held until they are stored:
+   * the table of the nodes holds a node weakly, and nothing else may hold a new node between createNode and addChild
+   */
+  private _fresh: Map<string, SpinalNode<any>> = new Map();
+  private _freshSweepAt = 256;
   /**
    * @param viewerEnv {boolean} if defined load graph from getModel
    */
@@ -69,10 +91,18 @@ class GraphManagerService {
     this.binders = new Map();
     this.listenersOnNodeAdded = new Map();
     this.listenerOnNodeRemove = new Map();
-    this.initProm = q.defer();
-    this.nodes = {};
+    let resolve: (graph: SpinalGraph<any>) => void;
+    let reject: (error: any) => void;
+    const promise = new Promise<SpinalGraph<any>>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    this.initProm = { promise, resolve, reject };
+    // id -> node and id -> node ref, by weak references: the service does not keep a node in memory by itself
+    // (the tables still read and write as plain objects: nodes[id], hasOwnProperty, Object.keys, delete)
+    this.nodes = weakTable<SpinalNode<any>>();
     this.graph = undefined;
-    this.nodesInfo = {};
+    this.nodesInfo = weakTable<SpinalNodeRef>();
     if (typeof viewerEnv !== 'undefined') {
       (<any>G_ROOT).spinal.spinalSystem
         .getModel()
@@ -93,7 +123,7 @@ class GraphManagerService {
    * @returns {Promise<String>}
    * @memberof GraphManagerService
    */
-  setGraphFromForgeFile(forgeFile: spinal.Model): Promise<String> {
+  setGraphFromForgeFile(forgeFile: any): Promise<String> {
     console.warn('deprecated use set graph instead');
     if (forgeFile instanceof SpinalNode) return this.setGraph(<any>forgeFile);
     if (!forgeFile.hasOwnProperty('graph')) {
@@ -125,10 +155,10 @@ class GraphManagerService {
   }
 
   /**
-   * @returns {q.Promise<SpinalGraph<any>>}
+   * @returns {Promise<SpinalGraph<any>>}
    * @memberof GraphManagerService
    */
-  waitForInitialization(): q.Promise<SpinalGraph<any>> {
+  waitForInitialization(): Promise<SpinalGraph<any>> {
     return this.initProm.promise;
   }
 
@@ -378,6 +408,8 @@ class GraphManagerService {
    */
   async getNodeAsync(id: string): Promise<SpinalNodeRef> {
     try {
+      // (a hub that keeps its nodes knows them by their id: one request, nothing walked)
+      if (await this.getRealNodeAsync(id)) return this.getInfo(id);
       const node = await this.findNode(id);
       return this.getInfo(node.id.get());
     } catch {
@@ -407,6 +439,36 @@ class GraphManagerService {
   }
 
   /**
+   * Return the node with the given id, asked to the hub when this program did not register it: a hub that keeps its
+   * nodes (SpinalHub 4.7.0, converted) answers by its index of the ids, in one request; on another hub the nodes
+   * under the graph of the service are searched by the hub (graph search, SpinalHub 4.6), never walked here.
+   * @param {string} id of the wanted node
+   * @returns {Promise<SpinalNode<any> | undefined>} undefined when no node has this id, or when the hub cannot say
+   * @memberof GraphManagerService
+   */
+  async getRealNodeAsync(id: string): Promise<SpinalNode<any> | undefined> {
+    const known = this.getRealNode(id);
+    if (known !== undefined || typeof id !== 'string' || id === '') return known;
+    try {
+      let node: SpinalNode<any>;
+      if (graphLayout() === 'native') {
+        const [found] = await nodesByStaticId([id]);
+        node = found[0];
+      } else if (this.graph && typeof this.graph.searchOnHub === 'function') {
+        const found = await this.graph.searchOnHub({ id, limit: 1, fallback: false });
+        node = found.nodes[0];
+      }
+      if (node instanceof SpinalNode) {
+        this._addNode(node);
+        return node;
+      }
+    } catch (e) {
+      // (the hub has no way to answer: as a node that was not registered)
+    }
+    return undefined;
+  }
+
+  /**
    * Return all the relation names of the node coresponding to id
    * @param {string} id of the node
    * @returns {string[]}
@@ -415,11 +477,7 @@ class GraphManagerService {
   getRelationNames(id: string): string[] {
     const relationNames = [];
     if (this.nodes.hasOwnProperty(id)) {
-      for (const [, relationMap] of this.nodes[id].children) {
-        if (relationMap && relationMap.keys) {
-          relationNames.push(...relationMap.keys());
-        }
-      }
+      relationNames.push(...this.nodes[id].getRelationNames());
     }
     return relationNames;
   }
@@ -440,11 +498,7 @@ class GraphManagerService {
     }
 
     if (relationNames.length === 0) {
-      for (const [, relationMap] of this.nodes[id].children) {
-        if (relationMap && relationMap.keys) {
-          relationNames.push(...relationMap.keys());
-        }
-      }
+      relationNames.push(...this.nodes[id].getRelationNames());
     }
 
     const children = await this.nodes[id].getChildren(relationNames);
@@ -487,28 +541,19 @@ class GraphManagerService {
    * @returns {SpinalNodeRef}
    * @memberof GraphManagerService
    */
-  getInfo(nodeId: string): SpinalNodeRef {
+getInfo(nodeId: string): SpinalNodeRef {
     if (!this.nodes.hasOwnProperty(nodeId)) {
       return;
     }
-    if (this.nodesInfo.hasOwnProperty(nodeId)) {
-      return this.nodesInfo[nodeId];
-    }
-
     const node = this.nodes[nodeId];
-    const res = <any>new Model();
-    for (const key of node.info._attribute_names) {
-      if (Object.prototype.hasOwnProperty.call(node.info, key)) {
-        const element = node.info[key];
-        res.add_attr(key, element);
-      }
+    // one ref per node, the same object at every call, brought up to date each time it is asked: its fields are
+    // those of the node now (it was a copy made once, right only for the nodes bound with bindNode)
+    let res = <any>this.nodesInfo[nodeId];
+    if (res === undefined) {
+      res = new Model();
+      this.nodesInfo[nodeId] = <SpinalNodeRef>res;
     }
-    res['childrenIds'] = node.getChildrenIds();
-    res['contextIds'] = node.contextIds;
-    res['element'] = node.element;
-    res['hasChildren'] = res['childrenIds'].length > 0;
-
-    this.nodesInfo[nodeId] = <SpinalNodeRef>res;
+    this._fillRef(res, node);
     return <SpinalNodeRef>res;
   }
 
@@ -520,29 +565,89 @@ class GraphManagerService {
    * @memberof GraphManagerService
    */
   setInfo(nodeId: string): void {
-    const node = this.nodes[nodeId];
-    if (!node)
+    if (!this.nodes.hasOwnProperty(nodeId))
       return console.error(
         `trying to setInfo of ${nodeId} but not registered.`
       );
-    let res = this.nodesInfo[nodeId];
-    if (!res) {
-      res = this.getInfo(nodeId);
-    } else {
-      for (const key of node.info._attribute_names) {
-        if (Object.prototype.hasOwnProperty.call(node.info, key)) {
-          const element = node.info[key];
-          if (!res[key]) {
-            res.add_attr(key, element);
-          } else if (element !== res[key]) {
-            res.mod_attr(key, element);
-          }
+    this.getInfo(nodeId);
+  }
+
+  /**
+   * the fields of a node ref, from its node: the attributes of info (the same models, not copies), childrenIds,
+   * contextIds, element, hasChildren
+   * @private
+   */
+  private _fillRef(res: any, node: SpinalNode<any>): void {
+    for (const key of node.info._attribute_names) {
+      if (Object.prototype.hasOwnProperty.call(node.info, key)) {
+        const element = node.info[key];
+        if (!res[key]) {
+          res.add_attr(key, element);
+        } else if (element !== res[key]) {
+          res.mod_attr(key, element);
         }
       }
-      res['childrenIds'] = node.getChildrenIds();
-      res['contextIds'] = node.contextIds;
-      res['element'] = node.element;
-      res['hasChildren'] = res['childrenIds'].length > 0;
+    }
+    // (assigned only when changed: a page that watches the ref is not told for nothing)
+    const childrenIds = this._childrenIdsOf(node);
+    const before = res['childrenIds'];
+    if (
+      !Array.isArray(before) ||
+      before.length !== childrenIds.length ||
+      before.some((id: string, i: number) => id !== childrenIds[i])
+    ) {
+      res['childrenIds'] = childrenIds;
+    }
+    let contextIds: any;
+    try {
+      contextIds = node.contextIds;
+    } catch (e) {
+      // (a node of the hub whose contexts are not in the program yet: the last known ones)
+      contextIds = res['contextIds'];
+    }
+    const idsBefore = res['contextIds'];
+    if (
+      idsBefore === undefined ||
+      contextIds === undefined ||
+      (idsBefore !== contextIds &&
+        String(idsBefore._attribute_names) !== String(contextIds._attribute_names))
+    ) {
+      res['contextIds'] = contextIds;
+    }
+    const element = node.element;
+    const elementBefore = res['element'];
+    if (
+      elementBefore === undefined ||
+      element === undefined ||
+      (elementBefore !== element &&
+        (elementBefore.ptr?.data?.value !== element.ptr?.data?.value ||
+          elementBefore.ptr?.data?.model !== element.ptr?.data?.model))
+    ) {
+      res['element'] = element;
+    }
+    const hasChildren = node.getNbChildren() > 0;
+    if (res['hasChildren'] !== hasChildren) res['hasChildren'] = hasChildren;
+  }
+
+  /**
+   * info.id of the children of a node. On a hub that keeps its nodes, the children of a relation of more than 256
+   * children are not listed with their node: those are in the answer once the program holds them all (after
+   * getChildren); hasChildren of the ref is right in every case.
+   * @private
+   */
+  private _childrenIdsOf(node: SpinalNode<any>): string[] {
+    try {
+      return node.getChildrenIds();
+    } catch (e) {
+      const ids: string[] = [];
+      for (const name of node.getRelationNames()) {
+        try {
+          ids.push(...(<any>node)._getRelation(name).getChildrenIds());
+        } catch (e2) {
+          // (not listed, not held: see above)
+        }
+      }
+      return ids;
     }
   }
 
@@ -795,7 +900,7 @@ class GraphManagerService {
   addContext(
     name: string,
     type?: string,
-    elt?: spinal.Model
+    elt?: Model
   ): Promise<SpinalContext<any>> {
     const context = new SpinalContext(name, type, elt);
     this.nodes[context.info.id.get()] = context;
@@ -877,7 +982,7 @@ class GraphManagerService {
    * @returns {string} return the child identifier
    * @memberof GraphManagerService
    */
-  createNode(info: { [key: string]: any }, element?: spinal.Model): string {
+  createNode(info: { [key: string]: any }, element?: Model): string {
     const node = new SpinalNode(undefined, undefined, element);
     if (!info.hasOwnProperty('type')) {
       info['type'] = node.getType().get();
@@ -1010,6 +1115,16 @@ class GraphManagerService {
   _addNode(node: SpinalNode<any>) {
     if (!this.nodes.hasOwnProperty(node.getId().get())) {
       this.nodes[node.info.id.get()] = node;
+      // a node the hub does not have yet is held here until it is stored (see _fresh)
+      if (!isStored(node)) {
+        this._fresh.set(node.info.id.get(), node);
+        if (this._fresh.size >= this._freshSweepAt) {
+          for (const [id, fresh] of this._fresh) {
+            if (isStored(fresh)) this._fresh.delete(id);
+          }
+          this._freshSweepAt = Math.max(256, this._fresh.size * 2);
+        }
+      }
 
       for (const callback of this.listenersOnNodeAdded.values()) {
         callback(node.info.id.get());

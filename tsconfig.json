@@ -1,23 +1,22 @@
 {
   "compilerOptions": {
-    "target": "es2015",
-    "module": "commonjs",
+    "target": "es2019",
+    "lib": [
+      "es2021",
+      "dom"
+    ],
+    "module": "node16",
+    "moduleResolution": "node16",
+    "rootDir": "src",
     "outDir": "dist",
     "declaration": true,
     "declarationDir": "./declarations",
     "sourceMap": true,
-    "moduleResolution": "node"
+    "strict": false,
+    "types": [
+      "node"
+    ]
   },
-  "types": [
-    "forge-viewer"
-  ],
-  "files": [
-    "./node_modules/spinal-core-connectorjs_type/declarations/SpinalModel.d.ts",
-    "src/interfaces/SpinalNodeRef.ts",
-    "src/interfaces/InfoModel.ts",
-    "src/interfaces/SpinalNodeObject.ts",
-    "src/interfaces/SpinalNodeFindPredicateFunc.ts"
-  ],
   "include": [
     "src/**/*.ts"
   ],

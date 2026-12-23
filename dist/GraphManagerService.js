@@ -22,23 +22,14 @@
  * with this file. If not, see
  * <http://resources.spinalcom.com/licenses.pdf>.
  */
-var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, generator) {
-    function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
-    return new (P || (P = Promise))(function (resolve, reject) {
-        function fulfilled(value) { try { step(generator.next(value)); } catch (e) { reject(e); } }
-        function rejected(value) { try { step(generator["throw"](value)); } catch (e) { reject(e); } }
-        function step(result) { result.done ? resolve(result.value) : adopt(result.value).then(fulfilled, rejected); }
-        step((generator = generator.apply(thisArg, _arguments || [])).next());
-    });
-};
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.GraphManagerService = void 0;
 // tslint:disable:function-name
 const spinal_model_graph_1 = require("spinal-model-graph");
 const qrcode = require("qrcode-generator");
-const q = require("q");
+const weakTable_1 = require("./weakTable");
 const SpinalNodeFindPredicateFunc_1 = require("./interfaces/SpinalNodeFindPredicateFunc");
-const spinal_core_connectorjs_type_1 = require("spinal-core-connectorjs_type");
+const spinal_core_connectorjs_1 = require("spinal-core-connectorjs");
 const G_ROOT = typeof window === 'undefined' ? global : window;
 /**
  *  @property {Map<string, Map<any, Callback>>} bindedNode
@@ -49,19 +40,38 @@ const G_ROOT = typeof window === 'undefined' ? global : window;
  *  @property {{[nodeId: string]: SpinalNode<any>}} nodes containing all SpinalNode currently loaded
  *  @property {SpinalGraph<any>} graph
  */
+/** the hub gave the node its id: the connector holds it from then on */
+function isStored(node) {
+    const id = node._server_id;
+    return typeof id === 'number' && id > 0 && (id & 3) === 0;
+}
 class GraphManagerService {
     /**
      * @param viewerEnv {boolean} if defined load graph from getModel
      */
     constructor(viewerEnv) {
+        /**
+         * the nodes the hub does not have yet (made here, by createNode or by the program), held until they are stored:
+         * the table of the nodes holds a node weakly, and nothing else may hold a new node between createNode and addChild
+         */
+        this._fresh = new Map();
+        this._freshSweepAt = 256;
         this.bindedNode = new Map();
         this.binders = new Map();
         this.listenersOnNodeAdded = new Map();
         this.listenerOnNodeRemove = new Map();
-        this.initProm = q.defer();
-        this.nodes = {};
+        let resolve;
+        let reject;
+        const promise = new Promise((res, rej) => {
+            resolve = res;
+            reject = rej;
+        });
+        this.initProm = { promise, resolve, reject };
+        // id -> node and id -> node ref, by weak references: the service does not keep a node in memory by itself
+        // (the tables still read and write as plain objects: nodes[id], hasOwnProperty, Object.keys, delete)
+        this.nodes = (0, weakTable_1.weakTable)();
         this.graph = undefined;
-        this.nodesInfo = {};
+        this.nodesInfo = (0, weakTable_1.weakTable)();
         if (typeof viewerEnv !== 'undefined') {
             G_ROOT.spinal.spinalSystem
                 .getModel()
@@ -98,22 +108,20 @@ class GraphManagerService {
      * @returns {Promise<String>} the id of the graph
      * @memberof GraphManagerService
      */
-    setGraph(graph) {
-        return __awaiter(this, void 0, void 0, function* () {
-            if (this.graph &&
-                typeof this.graph.getId === 'function' &&
-                this.nodes.hasOwnProperty(this.graph.getId().get())) {
-                delete this.nodes[this.graph.getId().get()];
-            }
-            this.graph = graph;
-            this.nodes[this.graph.getId().get()] = this.graph;
-            yield this.getChildren(this.graph.getId().get(), []);
-            this.initProm.resolve(this.graph);
-            return this.graph.getId().get();
-        });
+    async setGraph(graph) {
+        if (this.graph &&
+            typeof this.graph.getId === 'function' &&
+            this.nodes.hasOwnProperty(this.graph.getId().get())) {
+            delete this.nodes[this.graph.getId().get()];
+        }
+        this.graph = graph;
+        this.nodes[this.graph.getId().get()] = this.graph;
+        await this.getChildren(this.graph.getId().get(), []);
+        this.initProm.resolve(this.graph);
+        return this.graph.getId().get();
     }
     /**
-     * @returns {q.Promise<SpinalGraph<any>>}
+     * @returns {Promise<SpinalGraph<any>>}
      * @memberof GraphManagerService
      */
     waitForInitialization() {
@@ -124,22 +132,20 @@ class GraphManagerService {
      * @param id
      * @param stop
      */
-    findNode(id, stop = false) {
-        return __awaiter(this, void 0, void 0, function* () {
-            if (this.nodes.hasOwnProperty(id)) {
-                return this.getInfo(id);
-            }
-            for (const key in this.nodesInfo) {
-                if (this.nodesInfo.hasOwnProperty(key) && this.haveChildId(key, id)) {
-                    const children = yield this.getChildren(key);
-                    for (const child of children) {
-                        if (child.id.get() === id)
-                            return child;
-                    }
+    async findNode(id, stop = false) {
+        if (this.nodes.hasOwnProperty(id)) {
+            return this.getInfo(id);
+        }
+        for (const key in this.nodesInfo) {
+            if (this.nodesInfo.hasOwnProperty(key) && this.haveChildId(key, id)) {
+                const children = await this.getChildren(key);
+                for (const child of children) {
+                    if (child.id.get() === id)
+                        return child;
                 }
             }
-            return undefined;
-        });
+        }
+        return undefined;
     }
     haveChildId(nodeId, searchId) {
         const nodeRef = this.nodesInfo[nodeId];
@@ -158,18 +164,16 @@ class GraphManagerService {
      * node if valid
      * @return all node that validate the predicate
      */
-    findNodes(startId, relationNames, predicate) {
-        return __awaiter(this, void 0, void 0, function* () {
-            let node = this.graph;
-            if (this.nodes.hasOwnProperty(startId)) {
-                node = this.nodes[startId];
-            }
-            const found = yield node.find(relationNames, predicate);
-            for (const n of found) {
-                this._addNode(n);
-            }
-            return found;
-        });
+    async findNodes(startId, relationNames, predicate) {
+        let node = this.graph;
+        if (this.nodes.hasOwnProperty(startId)) {
+            node = this.nodes[startId];
+        }
+        const found = await node.find(relationNames, predicate);
+        for (const n of found) {
+            this._addNode(n);
+        }
+        return found;
     }
     /**
      * Find all nodes with the type "nodeType"
@@ -195,25 +199,23 @@ class GraphManagerService {
      * @throws {TypeError} If an element of relationNames is not a string
      * @throws {TypeError} If the predicate is not a function
      */
-    browseAnClassifyByType(startId, relationNames) {
-        return __awaiter(this, void 0, void 0, function* () {
-            let dataStructure = {
-                types: [],
-                data: {},
-            };
-            yield this.findNodes(startId, relationNames, (node) => {
-                let type = node.getType().get();
-                if (dataStructure.types.indexOf(type) === -1) {
-                    dataStructure.types.push(type);
-                }
-                if (typeof dataStructure.data[type] === 'undefined') {
-                    dataStructure.data[type] = [];
-                }
-                dataStructure.data[type].push(node.info);
-                return false;
-            });
-            return dataStructure;
+    async browseAnClassifyByType(startId, relationNames) {
+        let dataStructure = {
+            types: [],
+            data: {},
+        };
+        await this.findNodes(startId, relationNames, (node) => {
+            let type = node.getType().get();
+            if (dataStructure.types.indexOf(type) === -1) {
+                dataStructure.types.push(type);
+            }
+            if (typeof dataStructure.data[type] === 'undefined') {
+                dataStructure.data[type] = [];
+            }
+            dataStructure.data[type].push(node.info);
+            return false;
         });
+        return dataStructure;
     }
     /**
      * Recursively finds all the children nodes in the context for which the predicate is true..
@@ -225,18 +227,16 @@ class GraphManagerService {
      * @throws {TypeError} If context is not a SpinalContext
      * @throws {TypeError} If the predicate is not a function
      */
-    findInContext(startId, contextId, predicate = SpinalNodeFindPredicateFunc_1.DEFAULT_PREDICATE) {
-        return __awaiter(this, void 0, void 0, function* () {
-            let contextNode = this.getRealNode(contextId);
-            let startNode = this.getRealNode(startId);
-            if (contextNode && startNode) {
-                return startNode.findInContext(contextNode, predicate).then((found) => {
-                    if (found) {
-                        return found.map((el) => el.info);
-                    }
-                });
-            }
-        });
+    async findInContext(startId, contextId, predicate = SpinalNodeFindPredicateFunc_1.DEFAULT_PREDICATE) {
+        let contextNode = this.getRealNode(contextId);
+        let startNode = this.getRealNode(startId);
+        if (contextNode && startNode) {
+            return startNode.findInContext(contextNode, predicate).then((found) => {
+                if (found) {
+                    return found.map((el) => el.info);
+                }
+            });
+        }
     }
     /**
      * Recursively finds all the children nodes in the context for which the predicate is true..
@@ -267,25 +267,23 @@ class GraphManagerService {
      * @throws {TypeError} If an element of relationNames is not a string
      * @throws {TypeError} If the predicate is not a function
      */
-    browseAndClassifyByTypeInContext(startId, contextId) {
-        return __awaiter(this, void 0, void 0, function* () {
-            let dataStructure = {
-                types: [],
-                data: {},
-            };
-            yield this.findInContext(startId, contextId, (node) => {
-                let type = node.getType().get();
-                if (dataStructure.types.indexOf(type) === -1) {
-                    dataStructure.types.push(type);
-                }
-                if (typeof dataStructure.data[type] === 'undefined') {
-                    dataStructure.data[type] = [];
-                }
-                dataStructure.data[type].push(node.info);
-                return false;
-            });
-            return dataStructure;
+    async browseAndClassifyByTypeInContext(startId, contextId) {
+        let dataStructure = {
+            types: [],
+            data: {},
+        };
+        await this.findInContext(startId, contextId, (node) => {
+            let type = node.getType().get();
+            if (dataStructure.types.indexOf(type) === -1) {
+                dataStructure.types.push(type);
+            }
+            if (typeof dataStructure.data[type] === 'undefined') {
+                dataStructure.data[type] = [];
+            }
+            dataStructure.data[type].push(node.info);
+            return false;
         });
+        return dataStructure;
     }
     generateQRcode(nodeId) {
         const typeNumber = 0;
@@ -326,16 +324,17 @@ class GraphManagerService {
      * @param id of the wanted node
      * @returns {SpinalNodeRef | undefined}
      */
-    getNodeAsync(id) {
-        return __awaiter(this, void 0, void 0, function* () {
-            try {
-                const node = yield this.findNode(id);
-                return this.getInfo(node.id.get());
-            }
-            catch (_a) {
-                return undefined;
-            }
-        });
+    async getNodeAsync(id) {
+        try {
+            // (a hub that keeps its nodes knows them by their id: one request, nothing walked)
+            if (await this.getRealNodeAsync(id))
+                return this.getInfo(id);
+            const node = await this.findNode(id);
+            return this.getInfo(node.id.get());
+        }
+        catch {
+            return undefined;
+        }
     }
     /**
      * return the current graph
@@ -357,6 +356,38 @@ class GraphManagerService {
         return undefined;
     }
     /**
+     * Return the node with the given id, asked to the hub when this program did not register it: a hub that keeps its
+     * nodes (SpinalHub 4.7.0, converted) answers by its index of the ids, in one request; on another hub the nodes
+     * under the graph of the service are searched by the hub (graph search, SpinalHub 4.6), never walked here.
+     * @param {string} id of the wanted node
+     * @returns {Promise<SpinalNode<any> | undefined>} undefined when no node has this id, or when the hub cannot say
+     * @memberof GraphManagerService
+     */
+    async getRealNodeAsync(id) {
+        const known = this.getRealNode(id);
+        if (known !== undefined || typeof id !== 'string' || id === '')
+            return known;
+        try {
+            let node;
+            if ((0, spinal_model_graph_1.graphLayout)() === 'native') {
+                const [found] = await (0, spinal_model_graph_1.nodesByStaticId)([id]);
+                node = found[0];
+            }
+            else if (this.graph && typeof this.graph.searchOnHub === 'function') {
+                const found = await this.graph.searchOnHub({ id, limit: 1, fallback: false });
+                node = found.nodes[0];
+            }
+            if (node instanceof spinal_model_graph_1.SpinalNode) {
+                this._addNode(node);
+                return node;
+            }
+        }
+        catch (e) {
+            // (the hub has no way to answer: as a node that was not registered)
+        }
+        return undefined;
+    }
+    /**
      * Return all the relation names of the node coresponding to id
      * @param {string} id of the node
      * @returns {string[]}
@@ -365,11 +396,7 @@ class GraphManagerService {
     getRelationNames(id) {
         const relationNames = [];
         if (this.nodes.hasOwnProperty(id)) {
-            for (const [, relationMap] of this.nodes[id].children) {
-                if (relationMap && relationMap.keys) {
-                    relationNames.push(...relationMap.keys());
-                }
-            }
+            relationNames.push(...this.nodes[id].getRelationNames());
         }
         return relationNames;
     }
@@ -380,23 +407,17 @@ class GraphManagerService {
      * @returns {Promise<SpinalNodeRef[]>}
      * @memberof GraphManagerService
      */
-    getChildren(id, relationNames = []) {
-        return __awaiter(this, void 0, void 0, function* () {
-            if (!this.nodes.hasOwnProperty(id)) {
-                return Promise.reject(Error(`Node id: ${id} not found`));
-            }
-            if (relationNames.length === 0) {
-                for (const [, relationMap] of this.nodes[id].children) {
-                    if (relationMap && relationMap.keys) {
-                        relationNames.push(...relationMap.keys());
-                    }
-                }
-            }
-            const children = yield this.nodes[id].getChildren(relationNames);
-            return children.map((n) => {
-                this._addNode(n);
-                return this.getInfo(n.info.id.get());
-            });
+    async getChildren(id, relationNames = []) {
+        if (!this.nodes.hasOwnProperty(id)) {
+            return Promise.reject(Error(`Node id: ${id} not found`));
+        }
+        if (relationNames.length === 0) {
+            relationNames.push(...this.nodes[id].getRelationNames());
+        }
+        const children = await this.nodes[id].getChildren(relationNames);
+        return children.map((n) => {
+            this._addNode(n);
+            return this.getInfo(n.info.id.get());
         });
     }
     /**
@@ -406,17 +427,15 @@ class GraphManagerService {
      * @returns {Promise<SpinalNodeRef[]>} The info of the children that were found
      * @memberof GraphManagerService
      */
-    getChildrenInContext(parentId, contextId) {
-        return __awaiter(this, void 0, void 0, function* () {
-            if (!this.nodes.hasOwnProperty(parentId) ||
-                !this.nodes.hasOwnProperty(contextId)) {
-                throw new Error('parentId or contextId not found');
-            }
-            const children = yield this.nodes[parentId].getChildrenInContext(this.nodes[contextId]);
-            return children.map((n) => {
-                this._addNode(n);
-                return this.getInfo(n.info.id.get());
-            });
+    async getChildrenInContext(parentId, contextId) {
+        if (!this.nodes.hasOwnProperty(parentId) ||
+            !this.nodes.hasOwnProperty(contextId)) {
+            throw new Error('parentId or contextId not found');
+        }
+        const children = await this.nodes[parentId].getChildrenInContext(this.nodes[contextId]);
+        return children.map((n) => {
+            this._addNode(n);
+            return this.getInfo(n.info.id.get());
         });
     }
     /**
@@ -429,22 +448,15 @@ class GraphManagerService {
         if (!this.nodes.hasOwnProperty(nodeId)) {
             return;
         }
-        if (this.nodesInfo.hasOwnProperty(nodeId)) {
-            return this.nodesInfo[nodeId];
-        }
         const node = this.nodes[nodeId];
-        const res = new spinal_core_connectorjs_type_1.Model();
-        for (const key of node.info._attribute_names) {
-            if (Object.prototype.hasOwnProperty.call(node.info, key)) {
-                const element = node.info[key];
-                res.add_attr(key, element);
-            }
+        // one ref per node, the same object at every call, brought up to date each time it is asked: its fields are
+        // those of the node now (it was a copy made once, right only for the nodes bound with bindNode)
+        let res = this.nodesInfo[nodeId];
+        if (res === undefined) {
+            res = new spinal_core_connectorjs_1.Model();
+            this.nodesInfo[nodeId] = res;
         }
-        res['childrenIds'] = node.getChildrenIds();
-        res['contextIds'] = node.contextIds;
-        res['element'] = node.element;
-        res['hasChildren'] = res['childrenIds'].length > 0;
-        this.nodesInfo[nodeId] = res;
+        this._fillRef(res, node);
         return res;
     }
     /**
@@ -455,29 +467,85 @@ class GraphManagerService {
      * @memberof GraphManagerService
      */
     setInfo(nodeId) {
-        const node = this.nodes[nodeId];
-        if (!node)
+        if (!this.nodes.hasOwnProperty(nodeId))
             return console.error(`trying to setInfo of ${nodeId} but not registered.`);
-        let res = this.nodesInfo[nodeId];
-        if (!res) {
-            res = this.getInfo(nodeId);
-        }
-        else {
-            for (const key of node.info._attribute_names) {
-                if (Object.prototype.hasOwnProperty.call(node.info, key)) {
-                    const element = node.info[key];
-                    if (!res[key]) {
-                        res.add_attr(key, element);
-                    }
-                    else if (element !== res[key]) {
-                        res.mod_attr(key, element);
-                    }
+        this.getInfo(nodeId);
+    }
+    /**
+     * the fields of a node ref, from its node: the attributes of info (the same models, not copies), childrenIds,
+     * contextIds, element, hasChildren
+     * @private
+     */
+    _fillRef(res, node) {
+        var _a, _b, _c, _d, _e, _f, _g, _h;
+        for (const key of node.info._attribute_names) {
+            if (Object.prototype.hasOwnProperty.call(node.info, key)) {
+                const element = node.info[key];
+                if (!res[key]) {
+                    res.add_attr(key, element);
+                }
+                else if (element !== res[key]) {
+                    res.mod_attr(key, element);
                 }
             }
-            res['childrenIds'] = node.getChildrenIds();
-            res['contextIds'] = node.contextIds;
-            res['element'] = node.element;
-            res['hasChildren'] = res['childrenIds'].length > 0;
+        }
+        // (assigned only when changed: a page that watches the ref is not told for nothing)
+        const childrenIds = this._childrenIdsOf(node);
+        const before = res['childrenIds'];
+        if (!Array.isArray(before) ||
+            before.length !== childrenIds.length ||
+            before.some((id, i) => id !== childrenIds[i])) {
+            res['childrenIds'] = childrenIds;
+        }
+        let contextIds;
+        try {
+            contextIds = node.contextIds;
+        }
+        catch (e) {
+            // (a node of the hub whose contexts are not in the program yet: the last known ones)
+            contextIds = res['contextIds'];
+        }
+        const idsBefore = res['contextIds'];
+        if (idsBefore === undefined ||
+            contextIds === undefined ||
+            (idsBefore !== contextIds &&
+                String(idsBefore._attribute_names) !== String(contextIds._attribute_names))) {
+            res['contextIds'] = contextIds;
+        }
+        const element = node.element;
+        const elementBefore = res['element'];
+        if (elementBefore === undefined ||
+            element === undefined ||
+            (elementBefore !== element &&
+                (((_b = (_a = elementBefore.ptr) === null || _a === void 0 ? void 0 : _a.data) === null || _b === void 0 ? void 0 : _b.value) !== ((_d = (_c = element.ptr) === null || _c === void 0 ? void 0 : _c.data) === null || _d === void 0 ? void 0 : _d.value) ||
+                    ((_f = (_e = elementBefore.ptr) === null || _e === void 0 ? void 0 : _e.data) === null || _f === void 0 ? void 0 : _f.model) !== ((_h = (_g = element.ptr) === null || _g === void 0 ? void 0 : _g.data) === null || _h === void 0 ? void 0 : _h.model)))) {
+            res['element'] = element;
+        }
+        const hasChildren = node.getNbChildren() > 0;
+        if (res['hasChildren'] !== hasChildren)
+            res['hasChildren'] = hasChildren;
+    }
+    /**
+     * info.id of the children of a node. On a hub that keeps its nodes, the children of a relation of more than 256
+     * children are not listed with their node: those are in the answer once the program holds them all (after
+     * getChildren); hasChildren of the ref is right in every case.
+     * @private
+     */
+    _childrenIdsOf(node) {
+        try {
+            return node.getChildrenIds();
+        }
+        catch (e) {
+            const ids = [];
+            for (const name of node.getRelationNames()) {
+                try {
+                    ids.push(...node._getRelation(name).getChildrenIds());
+                }
+                catch (e2) {
+                    // (not listed, not held: see above)
+                }
+            }
+            return ids;
         }
     }
     /**
@@ -583,21 +651,19 @@ class GraphManagerService {
      * @returns
      * @memberof GraphManagerService
      */
-    moveChild(fromId, toId, childId, relationName, relationType) {
-        return __awaiter(this, void 0, void 0, function* () {
-            if (!this.nodes.hasOwnProperty(fromId)) {
-                return Promise.reject(`fromId: ${fromId} not found`);
-            }
-            if (!this.nodes.hasOwnProperty(toId)) {
-                return Promise.reject(`toId: ${toId} not found`);
-            }
-            if (!this.nodes.hasOwnProperty(childId)) {
-                return Promise.reject(`childId: ${childId} not found`);
-            }
-            yield this.nodes[fromId].removeChild(this.nodes[childId], relationName, relationType);
-            yield this.nodes[toId].addChild(this.nodes[childId], relationName, relationType);
-            return true;
-        });
+    async moveChild(fromId, toId, childId, relationName, relationType) {
+        if (!this.nodes.hasOwnProperty(fromId)) {
+            return Promise.reject(`fromId: ${fromId} not found`);
+        }
+        if (!this.nodes.hasOwnProperty(toId)) {
+            return Promise.reject(`toId: ${toId} not found`);
+        }
+        if (!this.nodes.hasOwnProperty(childId)) {
+            return Promise.reject(`childId: ${childId} not found`);
+        }
+        await this.nodes[fromId].removeChild(this.nodes[childId], relationName, relationType);
+        await this.nodes[toId].addChild(this.nodes[childId], relationName, relationType);
+        return true;
     }
     /**
      * @param {string} fromId
@@ -609,21 +675,19 @@ class GraphManagerService {
      * @returns
      * @memberof GraphManagerService
      */
-    moveChildInContext(fromId, toId, childId, contextId, relationName, relationType) {
-        return __awaiter(this, void 0, void 0, function* () {
-            if (!this.nodes.hasOwnProperty(fromId)) {
-                return Promise.reject(`fromId: ${fromId} not found`);
-            }
-            if (!this.nodes.hasOwnProperty(toId)) {
-                return Promise.reject(`toId: ${toId} not found`);
-            }
-            if (!this.nodes.hasOwnProperty(childId)) {
-                return Promise.reject(`childId: ${childId} not found`);
-            }
-            yield this.nodes[fromId].removeChild(this.nodes[childId], relationName, relationType);
-            yield this.nodes[toId].addChildInContext(this.nodes[childId], relationName, relationType, this.nodes[contextId]);
-            return true;
-        });
+    async moveChildInContext(fromId, toId, childId, contextId, relationName, relationType) {
+        if (!this.nodes.hasOwnProperty(fromId)) {
+            return Promise.reject(`fromId: ${fromId} not found`);
+        }
+        if (!this.nodes.hasOwnProperty(toId)) {
+            return Promise.reject(`toId: ${toId} not found`);
+        }
+        if (!this.nodes.hasOwnProperty(childId)) {
+            return Promise.reject(`childId: ${childId} not found`);
+        }
+        await this.nodes[fromId].removeChild(this.nodes[childId], relationName, relationType);
+        await this.nodes[toId].addChildInContext(this.nodes[childId], relationName, relationType, this.nodes[contextId]);
+        return true;
     }
     /**
      * Remove the child corresponding to childId from the node corresponding to parentId.
@@ -634,29 +698,27 @@ class GraphManagerService {
      * @param stop
      * @returns {Promise<boolean>}
      */
-    removeChild(nodeId, childId, relationName, relationType, stop = false) {
-        return __awaiter(this, void 0, void 0, function* () {
-            if (!this.nodes.hasOwnProperty(nodeId)) {
-                return Promise.reject(Error('nodeId unknown.'));
+    async removeChild(nodeId, childId, relationName, relationType, stop = false) {
+        if (!this.nodes.hasOwnProperty(nodeId)) {
+            return Promise.reject(Error('nodeId unknown.'));
+        }
+        if (!this.nodes.hasOwnProperty(childId) && !stop) {
+            try {
+                await this.getChildren(nodeId, []);
+                return await this.removeChild(nodeId, childId, relationName, relationType, true);
             }
-            if (!this.nodes.hasOwnProperty(childId) && !stop) {
-                try {
-                    yield this.getChildren(nodeId, []);
-                    return yield this.removeChild(nodeId, childId, relationName, relationType, true);
-                }
-                catch (e) {
-                    console.error(e);
-                }
+            catch (e) {
+                console.error(e);
             }
-            if (this.nodes.hasOwnProperty(childId)) {
-                for (const callback of this.listenerOnNodeRemove.values()) {
-                    callback(nodeId);
-                }
-                yield this.nodes[nodeId].removeChild(this.nodes[childId], relationName, relationType);
-                return true;
+        }
+        if (this.nodes.hasOwnProperty(childId)) {
+            for (const callback of this.listenerOnNodeRemove.values()) {
+                callback(nodeId);
             }
-            return Promise.reject(Error('childId unknown. It might already been removed from the parent node'));
-        });
+            await this.nodes[nodeId].removeChild(this.nodes[childId], relationName, relationType);
+            return true;
+        }
+        return Promise.reject(Error('childId unknown. It might already been removed from the parent node'));
     }
     /**
      * Add a context to the graph
@@ -793,17 +855,15 @@ class GraphManagerService {
      * @returns {Promise<boolean>} return true if the child could be added false otherwise.
      * @memberof GraphManagerService
      */
-    addChild(parentId, childId, relationName, relationType) {
-        return __awaiter(this, void 0, void 0, function* () {
-            if (!this.nodes.hasOwnProperty(parentId)) {
-                return Promise.resolve(false);
-            }
-            if (!this.nodes.hasOwnProperty(childId)) {
-                return Promise.resolve(false);
-            }
-            yield this.nodes[parentId].addChild(this.nodes[childId], relationName, relationType);
-            return true;
-        });
+    async addChild(parentId, childId, relationName, relationType) {
+        if (!this.nodes.hasOwnProperty(parentId)) {
+            return Promise.resolve(false);
+        }
+        if (!this.nodes.hasOwnProperty(childId)) {
+            return Promise.resolve(false);
+        }
+        await this.nodes[parentId].addChild(this.nodes[childId], relationName, relationType);
+        return true;
     }
     /**
      *
@@ -823,21 +883,19 @@ class GraphManagerService {
         const nodeId = this.createNode(node.info, node.element);
         return this.addChild(parentId, nodeId, relationName, relationType);
     }
-    isChild(parentId, childId, linkRelationName) {
-        return __awaiter(this, void 0, void 0, function* () {
-            if (!this.nodes.hasOwnProperty(parentId)) {
-                return Promise.resolve(false);
+    async isChild(parentId, childId, linkRelationName) {
+        if (!this.nodes.hasOwnProperty(parentId)) {
+            return Promise.resolve(false);
+        }
+        const children = await this.nodes[parentId].getChildren(linkRelationName);
+        let res = false;
+        for (const child of children) {
+            this._addNode(child);
+            if (child.info.id.get() === childId) {
+                res = true;
             }
-            const children = yield this.nodes[parentId].getChildren(linkRelationName);
-            let res = false;
-            for (const child of children) {
-                this._addNode(child);
-                if (child.info.id.get() === childId) {
-                    res = true;
-                }
-            }
-            return res;
-        });
+        }
+        return res;
     }
     /**
      * add a node to the set of node
@@ -847,6 +905,17 @@ class GraphManagerService {
     _addNode(node) {
         if (!this.nodes.hasOwnProperty(node.getId().get())) {
             this.nodes[node.info.id.get()] = node;
+            // a node the hub does not have yet is held here until it is stored (see _fresh)
+            if (!isStored(node)) {
+                this._fresh.set(node.info.id.get(), node);
+                if (this._fresh.size >= this._freshSweepAt) {
+                    for (const [id, fresh] of this._fresh) {
+                        if (isStored(fresh))
+                            this._fresh.delete(id);
+                    }
+                    this._freshSweepAt = Math.max(256, this._fresh.size * 2);
+                }
+            }
             for (const callback of this.listenersOnNodeAdded.values()) {
                 callback(node.info.id.get());
             }
@@ -940,18 +1009,16 @@ class GraphManagerService {
      * @throws {TypeError} If the relationNames are neither an array, a string or omitted
      * @throws {TypeError} If an element of relationNames is not a string
      */
-    getParents(nodeId, relationNames) {
-        return __awaiter(this, void 0, void 0, function* () {
-            let node = this.nodes[nodeId];
-            if (node) {
-                const result = yield node.getParents(relationNames);
-                const parents = result.filter((parent) => parent instanceof spinal_model_graph_1.SpinalNode);
-                return parents.map((parent_1) => {
-                    this._addNode(parent_1);
-                    return this.getInfo(parent_1.getId().get());
-                });
-            }
-        });
+    async getParents(nodeId, relationNames) {
+        let node = this.nodes[nodeId];
+        if (node) {
+            const result = await node.getParents(relationNames);
+            const parents = result.filter((parent) => parent instanceof spinal_model_graph_1.SpinalNode);
+            return parents.map((parent_1) => {
+                this._addNode(parent_1);
+                return this.getInfo(parent_1.getId().get());
+            });
+        }
     }
 }
 exports.GraphManagerService = GraphManagerService;

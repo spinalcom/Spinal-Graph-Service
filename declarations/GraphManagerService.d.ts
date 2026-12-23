@@ -1,24 +1,15 @@
 import { SpinalContext, SpinalGraph, SpinalNode } from 'spinal-model-graph';
-import * as q from 'q';
 import type { SpinalNodeRef } from './interfaces/SpinalNodeRef';
 import type { SpinalNodeObject } from './interfaces/SpinalNodeObject';
 import { type SpinalNodeFindPredicateFunc } from './interfaces/SpinalNodeFindPredicateFunc';
+import { Model } from 'spinal-core-connectorjs';
 /**
  * @type (node: string | SpinalNodeRef) => any
  */
-declare type callback = (node: string | SpinalNodeRef) => any;
-/**
- *  @property {Map<string, Map<any, Callback>>} bindedNode
- *    NodeId => Caller => Callback. All nodes that are bind
- *  @property {Map<String, callback>} binders NodeId => CallBack from bind method.
- *  @property {Map<any, callback>} listeners
- *    caller => callback. List of all listeners on node added
- *  @property {{[nodeId: string]: SpinalNode<any>}} nodes containing all SpinalNode currently loaded
- *  @property {SpinalGraph<any>} graph
- */
+type callback = (node: string | SpinalNodeRef) => any;
 declare class GraphManagerService {
     bindedNode: Map<string, Map<any, callback>>;
-    binders: Map<String, spinal.Process>;
+    binders: Map<String, any>;
     listenersOnNodeAdded: Map<any, callback>;
     listenerOnNodeRemove: Map<any, callback>;
     initialized: Promise<boolean>;
@@ -29,7 +20,17 @@ declare class GraphManagerService {
         [nodeId: string]: SpinalNodeRef;
     };
     graph: SpinalGraph<any>;
-    initProm: q.Deferred<SpinalGraph<any>>;
+    initProm: {
+        promise: Promise<SpinalGraph<any>>;
+        resolve: (graph: SpinalGraph<any>) => void;
+        reject: (error: any) => void;
+    };
+    /**
+     * the nodes the hub does not have yet (made here, by createNode or by the program), held until they are stored:
+     * the table of the nodes holds a node weakly, and nothing else may hold a new node between createNode and addChild
+     */
+    private _fresh;
+    private _freshSweepAt;
     /**
      * @param viewerEnv {boolean} if defined load graph from getModel
      */
@@ -40,7 +41,7 @@ declare class GraphManagerService {
      * @returns {Promise<String>}
      * @memberof GraphManagerService
      */
-    setGraphFromForgeFile(forgeFile: spinal.Model): Promise<String>;
+    setGraphFromForgeFile(forgeFile: any): Promise<String>;
     /**
      * @param {SpinalGraph<any>} graph
      * @returns {Promise<String>} the id of the graph
@@ -48,10 +49,10 @@ declare class GraphManagerService {
      */
     setGraph(graph: SpinalGraph<any>): Promise<String>;
     /**
-     * @returns {q.Promise<SpinalGraph<any>>}
+     * @returns {Promise<SpinalGraph<any>>}
      * @memberof GraphManagerService
      */
-    waitForInitialization(): q.Promise<SpinalGraph<any>>;
+    waitForInitialization(): Promise<SpinalGraph<any>>;
     /**
      * Find a node with it id
      * @param id
@@ -167,6 +168,15 @@ declare class GraphManagerService {
      */
     getRealNode(id: string): SpinalNode<any>;
     /**
+     * Return the node with the given id, asked to the hub when this program did not register it: a hub that keeps its
+     * nodes (SpinalHub 4.7.0, converted) answers by its index of the ids, in one request; on another hub the nodes
+     * under the graph of the service are searched by the hub (graph search, SpinalHub 4.6), never walked here.
+     * @param {string} id of the wanted node
+     * @returns {Promise<SpinalNode<any> | undefined>} undefined when no node has this id, or when the hub cannot say
+     * @memberof GraphManagerService
+     */
+    getRealNodeAsync(id: string): Promise<SpinalNode<any> | undefined>;
+    /**
      * Return all the relation names of the node coresponding to id
      * @param {string} id of the node
      * @returns {string[]}
@@ -204,6 +214,19 @@ declare class GraphManagerService {
      * @memberof GraphManagerService
      */
     setInfo(nodeId: string): void;
+    /**
+     * the fields of a node ref, from its node: the attributes of info (the same models, not copies), childrenIds,
+     * contextIds, element, hasChildren
+     * @private
+     */
+    private _fillRef;
+    /**
+     * info.id of the children of a node. On a hub that keeps its nodes, the children of a relation of more than 256
+     * children are not listed with their node: those are in the answer once the program holds them all (after
+     * getChildren); hasChildren of the ref is right in every case.
+     * @private
+     */
+    private _childrenIdsOf;
     /**
      * @param {string} nodeId
      * @returns {string[]}
@@ -293,7 +316,7 @@ declare class GraphManagerService {
      * @returns {Promise<SpinalContext>}
      * @memberof GraphManagerService
      */
-    addContext(name: string, type?: string, elt?: spinal.Model): Promise<SpinalContext<any>>;
+    addContext(name: string, type?: string, elt?: Model): Promise<SpinalContext<any>>;
     /**
      * @param {string} name
      * @returns {SpinalContext}
@@ -328,7 +351,7 @@ declare class GraphManagerService {
      */
     createNode(info: {
         [key: string]: any;
-    }, element?: spinal.Model): string;
+    }, element?: Model): string;
     /**
      * d
      * @param {string} parentId
