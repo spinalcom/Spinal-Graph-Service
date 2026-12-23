@@ -1,3 +1,10 @@
+# 2.0.1 (alpha line)
+
+- `getChildrenIdsAsync(id)`: the ids of every child of a node on every hub (those of a relation of more than 256
+  children asked to the hub on a converted hub, where `getChildrenIds(id)` throws `children-not-listed`)
+- a node ref has `childrenIdsPartial`: `true` when its `childrenIds` leave out such a relation (they did so without
+  saying it); `findNode` asks the ids of those refs to the hub
+
 # 2.0.0 (alpha line)
 
 - works on both layouts of a hub (spinal-model-graph 4, spinal-core-connectorjs 2.10): see README

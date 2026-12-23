@@ -59,6 +59,11 @@ declare class GraphManagerService {
      * @param stop
      */
     findNode(id: string, stop?: boolean): Promise<SpinalNodeRef>;
+    /**
+     * whether childrenIds of the ref of a node has an id. On a ref whose childrenIdsPartial is true (a relation of more
+     * than 256 children on a hub that keeps its nodes), only the listed ids are looked at: getChildrenIdsAsync gives
+     * them all.
+     */
     haveChildId(nodeId: string, searchId: string): boolean;
     /**
      * Find all the nodes that validate the predicate
@@ -221,18 +226,31 @@ declare class GraphManagerService {
      */
     private _fillRef;
     /**
-     * info.id of the children of a node. On a hub that keeps its nodes, the children of a relation of more than 256
-     * children are not listed with their node: those are in the answer once the program holds them all (after
-     * getChildren); hasChildren of the ref is right in every case.
+     * info.id of the children of a node, as far as the program can tell without asking the hub. On a hub that keeps
+     * its nodes, the children of a relation of more than 256 children are not listed with their node: those are in the
+     * answer once the program holds them all (after getChildren), and partial is true until then.
      * @private
      */
     private _childrenIdsOf;
     /**
+     * info.id of the children of a node the program has. It is synchronous: on a hub that keeps its nodes (SpinalHub
+     * 4.7, converted), a node with a relation of more than 256 children that the program does not hold all throws
+     * SpinalGraphDataError 'children-not-listed'. getChildrenIdsAsync answers in every case.
      * @param {string} nodeId
      * @returns {string[]}
      * @memberof GraphManagerService
      */
     getChildrenIds(nodeId: string): string[];
+    /**
+     * info.id of every child of a node, in the order of getChildrenIds, on every hub. The same answer as
+     * getChildrenIds when it can give one (a hub not converted, or relations of 256 children or fewer: nothing asked);
+     * the ids of a relation not listed with its node are asked to the hub (nothing loaded). A node this program did not
+     * register is looked for as getRealNodeAsync does.
+     * @param {string} nodeId
+     * @returns {Promise<string[] | undefined>} undefined when no node has this id
+     * @memberof GraphManagerService
+     */
+    getChildrenIdsAsync(nodeId: string): Promise<string[]>;
     /**
      * @param {any} caller
      * @param {callback} callback

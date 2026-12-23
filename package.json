@@ -1,6 +1,6 @@
 {
   "name": "spinal-env-viewer-graph-service",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "SpinalGraphService: nodes by id over spinal-model-graph (alpha line: both layouts of a hub)",
   "main": "dist/index.js",
   "scripts": {

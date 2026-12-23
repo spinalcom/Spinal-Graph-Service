@@ -52,6 +52,56 @@ const scenarios = {
     await sleep(500);
     return { roomId };
   },
+  // a node with a relation of arg.long children and one of 3 (the hub of the test lists 16 at most)
+  async buildLong() {
+    const conn = spinalCore.connect(`http://168:${password}@127.0.0.1:${port}/`);
+    const graph = new SpinalGraph('graph');
+    await SpinalGraphService.setGraph(graph);
+    const context = await SpinalGraphService.addContext('groups', 'groupContext');
+    const contextId = context.getId().get();
+    const parentId = SpinalGraphService.createNode({ name: 'group', type: 'group' });
+    await SpinalGraphService.addChildInContext(contextId, parentId, contextId, 'hasGroup', 'PtrLst');
+    const ids = [];
+    for (let i = 0; i < arg.long; i++) {
+      const id = SpinalGraphService.createNode({ name: `room ${i}`, type: 'geographicRoom' });
+      await SpinalGraphService.addChild(parentId, id, 'groupHasRoom', 'PtrLst');
+      ids.push(id);
+    }
+    for (let i = 0; i < 3; i++) {
+      const id = SpinalGraphService.createNode({ name: `desk ${i}`, type: 'equipment' });
+      await SpinalGraphService.addChild(parentId, id, 'groupHasDesk', 'PtrLst');
+      ids.push(id);
+    }
+    await new Promise((resolve, reject) => spinalCore.store(conn, graph, '/__users__/admin/graph', resolve, () => reject(new Error('not stored'))));
+    await graphSettled();
+    await sleep(500);
+    return { contextId, parentId, ids };
+  },
+  // the ids of that node from a program that did not make it: getInfo, getChildrenIds, getChildrenIdsAsync, findNode
+  async readLong() {
+    const conn = spinalCore.connect(`http://168:${password}@127.0.0.1:${port}/`);
+    const graph = await spinalCore.load(conn, '/__users__/admin/graph');
+    await SpinalGraphService.setGraph(graph);
+    await SpinalGraphService.getChildren(arg.contextId, ['hasGroup']);
+    const ref = SpinalGraphService.getInfo(arg.parentId);
+    const before = { ids: ref.childrenIds.slice(), partial: ref.childrenIdsPartial, hasChildren: ref.hasChildren };
+    let sync;
+    try {
+      sync = { ids: SpinalGraphService.getChildrenIds(arg.parentId) };
+    } catch (e) {
+      sync = { error: e.code || String(e.message) };
+    }
+    const asyncIds = await SpinalGraphService.getChildrenIdsAsync(arg.parentId);
+    const stillNotHeld = SpinalGraphService.getRealNode(arg.ids[0]) === undefined;
+    // (a child of the long relation, not registered: found through the ids of the partial ref)
+    const found = await SpinalGraphService.findNode(arg.ids[arg.ids.length - 5]);
+    const after = SpinalGraphService.getInfo(arg.parentId);
+    return {
+      layout: graphLayout(), before, sync, asyncIds, stillNotHeld, found: found && found.id.get(),
+      after: { ids: after.childrenIds.slice(), partial: after.childrenIdsPartial, same: after === ref },
+      unknown: await SpinalGraphService.getChildrenIdsAsync('no-such-id'),
+    };
+  },
   async lookup() {
     const conn = spinalCore.connect(`http://168:${password}@127.0.0.1:${port}/`);
     const graph = await spinalCore.load(conn, '/__users__/admin/graph');

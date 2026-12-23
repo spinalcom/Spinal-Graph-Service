@@ -104,6 +104,7 @@ for (const layout of ['classic', 'native']) {
       assert.equal(node.getName().get(), 'room 2');
       assert.deepEqual(Object.keys(ref.get()).sort(), ['directModificationDate', 'id', 'indirectModificationDate', 'name', 'type']);
       assert.deepEqual(ref.childrenIds, []);
+      assert.equal(ref.childrenIdsPartial, false);
       assert.equal(ref.hasChildren, false);
       assert.equal((await ref.element.load()).area.get(), 20);
       // changed without bindNode: the ref follows at the next getInfo (it was a copy made once)
@@ -111,6 +112,9 @@ for (const layout of ['classic', 'native']) {
       await service.addChildInContext(id, childId, context.getId().get(), 'hasEquipment', 'PtrLst');
       assert.equal(service.getInfo(id), ref);
       assert.deepEqual(ref.childrenIds, [childId]);
+      assert.equal(ref.childrenIdsPartial, false);
+      assert.deepEqual(await service.getChildrenIdsAsync(id), [childId]);
+      assert.equal(await service.getChildrenIdsAsync('nothing'), undefined);
       assert.equal(ref.hasChildren, true);
       const childRef = service.getInfo(childId);
       assert.equal(childRef.contextIds.has(context.getId().get()), true);
@@ -243,6 +247,34 @@ describe('the graph service on a real hub', { skip: BIN && fs.existsSync(BIN) ? 
         assert.equal(got.unknown, true);
         // (the nodes under the graph were not loaded for it: the graph, its contexts, and the node asked)
         assert.ok(got.registered <= 4, `${got.registered} nodes registered`);
+      });
+    });
+
+    it(`${kind}: a relation longer than the list of a node is said to be left out of childrenIds, and getChildrenIdsAsync gives it`, async (t) => {
+      await withHub([...options, '--graph-list-max', '16'], async (run) => {
+        const built = await run('buildLong', { long: 40 });
+        const got = await run('readLong', built);
+        if (kind === 'a classic hub' && got.layout === 'native') return t.skip('this run starts every hub with --graph-native');
+        const desks = built.ids.slice(40);
+        assert.equal(got.before.hasChildren, true);
+        assert.deepEqual(got.asyncIds.slice().sort(), built.ids.slice().sort());
+        assert.equal(got.found, built.ids[built.ids.length - 5]);
+        assert.equal(got.unknown, undefined);
+        if (got.layout === 'native') {
+          // the 40 are not listed with the node and not held: left out, and said so
+          assert.deepEqual(got.before.ids, desks);
+          assert.equal(got.before.partial, true);
+          assert.deepEqual(got.sync, { error: 'children-not-listed' });
+          assert.equal(got.stillNotHeld, true);
+        } else {
+          assert.deepEqual(got.before.ids.slice().sort(), built.ids.slice().sort());
+          assert.equal(got.before.partial, false);
+          assert.deepEqual(got.sync.ids, got.asyncIds);
+        }
+        // (findNode loaded the children of the node: the ref is whole again, the same object)
+        assert.deepEqual(got.after.ids.slice().sort(), built.ids.slice().sort());
+        assert.equal(got.after.partial, false);
+        assert.equal(got.after.same, true);
       });
     });
   }

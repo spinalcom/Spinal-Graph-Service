@@ -30,6 +30,10 @@ const qrcode = require("qrcode-generator");
 const weakTable_1 = require("./weakTable");
 const SpinalNodeFindPredicateFunc_1 = require("./interfaces/SpinalNodeFindPredicateFunc");
 const spinal_core_connectorjs_1 = require("spinal-core-connectorjs");
+/** the error of a synchronous children ids call past the list of a node (spinal-model-graph 4, converted hub) */
+function isNotListed(e) {
+    return !!e && e.code === 'children-not-listed';
+}
 const G_ROOT = typeof window === 'undefined' ? global : window;
 /**
  *  @property {Map<string, Map<any, Callback>>} bindedNode
@@ -137,7 +141,14 @@ class GraphManagerService {
             return this.getInfo(id);
         }
         for (const key in this.nodesInfo) {
-            if (this.nodesInfo.hasOwnProperty(key) && this.haveChildId(key, id)) {
+            if (!this.nodesInfo.hasOwnProperty(key))
+                continue;
+            const ref = this.nodesInfo[key];
+            // (a ref whose childrenIds leave out a relation not listed with its node: its ids asked to the hub)
+            const hasChild = ref && ref.childrenIdsPartial === true
+                ? ((await this.getChildrenIdsAsync(key)) || []).includes(id)
+                : this.haveChildId(key, id);
+            if (hasChild) {
                 const children = await this.getChildren(key);
                 for (const child of children) {
                     if (child.id.get() === id)
@@ -147,6 +158,11 @@ class GraphManagerService {
         }
         return undefined;
     }
+    /**
+     * whether childrenIds of the ref of a node has an id. On a ref whose childrenIdsPartial is true (a relation of more
+     * than 256 children on a hub that keeps its nodes), only the listed ids are looked at: getChildrenIdsAsync gives
+     * them all.
+     */
     haveChildId(nodeId, searchId) {
         const nodeRef = this.nodesInfo[nodeId];
         if (!nodeRef)
@@ -490,13 +506,15 @@ class GraphManagerService {
             }
         }
         // (assigned only when changed: a page that watches the ref is not told for nothing)
-        const childrenIds = this._childrenIdsOf(node);
+        const { ids: childrenIds, partial } = this._childrenIdsOf(node);
         const before = res['childrenIds'];
         if (!Array.isArray(before) ||
             before.length !== childrenIds.length ||
             before.some((id, i) => id !== childrenIds[i])) {
             res['childrenIds'] = childrenIds;
         }
+        if (res['childrenIdsPartial'] !== partial)
+            res['childrenIdsPartial'] = partial;
         let contextIds;
         try {
             contextIds = node.contextIds;
@@ -526,29 +544,35 @@ class GraphManagerService {
             res['hasChildren'] = hasChildren;
     }
     /**
-     * info.id of the children of a node. On a hub that keeps its nodes, the children of a relation of more than 256
-     * children are not listed with their node: those are in the answer once the program holds them all (after
-     * getChildren); hasChildren of the ref is right in every case.
+     * info.id of the children of a node, as far as the program can tell without asking the hub. On a hub that keeps
+     * its nodes, the children of a relation of more than 256 children are not listed with their node: those are in the
+     * answer once the program holds them all (after getChildren), and partial is true until then.
      * @private
      */
     _childrenIdsOf(node) {
         try {
-            return node.getChildrenIds();
+            return { ids: node.getChildrenIds(), partial: false };
         }
         catch (e) {
+            // (getInfo does not throw: a relation whose ids cannot be read here is left out, and said so)
             const ids = [];
+            let partial = false;
             for (const name of node.getRelationNames()) {
                 try {
                     ids.push(...node._getRelation(name).getChildrenIds());
                 }
                 catch (e2) {
                     // (not listed, not held: see above)
+                    partial = true;
                 }
             }
-            return ids;
+            return { ids, partial };
         }
     }
     /**
+     * info.id of the children of a node the program has. It is synchronous: on a hub that keeps its nodes (SpinalHub
+     * 4.7, converted), a node with a relation of more than 256 children that the program does not hold all throws
+     * SpinalGraphDataError 'children-not-listed'. getChildrenIdsAsync answers in every case.
      * @param {string} nodeId
      * @returns {string[]}
      * @memberof GraphManagerService
@@ -557,6 +581,38 @@ class GraphManagerService {
         if (this.nodes.hasOwnProperty(nodeId)) {
             return this.nodes[nodeId].getChildrenIds();
         }
+    }
+    /**
+     * info.id of every child of a node, in the order of getChildrenIds, on every hub. The same answer as
+     * getChildrenIds when it can give one (a hub not converted, or relations of 256 children or fewer: nothing asked);
+     * the ids of a relation not listed with its node are asked to the hub (nothing loaded). A node this program did not
+     * register is looked for as getRealNodeAsync does.
+     * @param {string} nodeId
+     * @returns {Promise<string[] | undefined>} undefined when no node has this id
+     * @memberof GraphManagerService
+     */
+    async getChildrenIdsAsync(nodeId) {
+        const node = this.nodes.hasOwnProperty(nodeId) ? this.nodes[nodeId] : await this.getRealNodeAsync(nodeId);
+        if (node === undefined)
+            return undefined;
+        try {
+            return node.getChildrenIds();
+        }
+        catch (e) {
+            if (!isNotListed(e))
+                throw e;
+        }
+        const ids = [];
+        for (const name of node.getRelationNames()) {
+            const relation = node._getRelation(name);
+            if (!relation)
+                continue;
+            if (typeof relation.getChildrenIdsAsync === 'function')
+                ids.push(...(await relation.getChildrenIdsAsync()));
+            else
+                ids.push(...relation.getChildrenIds());
+        }
+        return ids;
     }
     /**
      * @param {any} caller
@@ -932,7 +988,16 @@ class GraphManagerService {
         if (!this.nodes.hasOwnProperty(nodeId)) {
             return false;
         }
-        const childrenIds = this.nodes[nodeId].getChildrenIds();
+        let childrenIds;
+        try {
+            childrenIds = this.nodes[nodeId].getChildrenIds();
+        }
+        catch (e) {
+            // (a relation not listed with its node, whose children the program does not hold all)
+            if (isNotListed(e))
+                return false;
+            throw e;
+        }
         let hasAllChild = true;
         for (let i = 0; i < childrenIds.length && hasAllChild; i += 1) {
             hasAllChild = this.nodes.hasOwnProperty(childrenIds[i]);
